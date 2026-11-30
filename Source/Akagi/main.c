@@ -168,6 +168,107 @@ NTSTATUS WINAPI ucmMain(
 }
 
 /*
+* ucmAutoWriteString
+*
+* Purpose:
+*
+* Append a Unicode string to the auto-scan report file.
+*
+*/
+static VOID ucmAutoWriteString(
+    _In_ HANDLE hFile,
+    _In_ LPCWSTR Text
+)
+{
+    ULONG bytesIO = 0;
+
+    if (hFile != INVALID_HANDLE_VALUE)
+        WriteFile(hFile, Text, (ULONG)(wcslen(Text) * sizeof(WCHAR)), &bytesIO, NULL);
+}
+
+/*
+* ucmAutoRequested
+*
+* Purpose:
+*
+* Check command line for auto-scan switch: all, -a, --all or /all.
+*
+*/
+static BOOLEAN ucmAutoRequested(VOID)
+{
+    WCHAR szBuffer[MAX_PATH + 1];
+    ULONG bytesIO = 0;
+
+    RtlSecureZeroMemory(szBuffer, sizeof(szBuffer));
+    GetCommandLineParam(GetCommandLine(), 1, szBuffer, MAX_PATH, &bytesIO);
+    if (bytesIO == 0)
+        return FALSE;
+
+    return ((_wcsicmp(szBuffer, L"all") == 0) ||
+        (_wcsicmp(szBuffer, L"-a") == 0) ||
+        (_wcsicmp(szBuffer, L"--all") == 0) ||
+        (_wcsicmp(szBuffer, L"/all") == 0));
+}
+
+/*
+* ucmAutoScan
+*
+* Purpose:
+*
+* Run every method in the dispatch table and save a report next to the
+* executable (uacme-results.txt) listing every method that succeeded.
+*
+*/
+static NTSTATUS ucmAutoScan(VOID)
+{
+    WCHAR szPath[MAX_PATH + 1], szLine[MAX_PATH + 1], *pszSlash;
+    HANDLE hFile;
+    ULONG method, tested = 0, succeeded = 0;
+    NTSTATUS status;
+
+    RtlSecureZeroMemory(szPath, sizeof(szPath));
+    GetModuleFileName(NULL, szPath, MAX_PATH);
+
+    pszSlash = wcsrchr(szPath, L'\\');
+    if (pszSlash != NULL) {
+        pszSlash[1] = 0;
+        wcscat(szPath, L"uacme-results.txt");
+    }
+    else {
+        wcscpy(szPath, L"uacme-results.txt");
+    }
+
+    hFile = CreateFile(szPath, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE)
+        return STATUS_ACCESS_DENIED;
+
+    ucmAutoWriteString(hFile, L"UACMe automatic method scan\r\n");
+    ucmAutoWriteString(hFile, L"============================\r\n");
+
+    for (method = UacMethodTest + 1; method < UacMethodMax; method++) {
+        status = ucmMain((UCM_METHOD)method, NULL, 0);
+        tested++;
+
+        if (NT_SUCCESS(status)) {
+            wsprintf(szLine, L"[+] Method %u: WORKS (0x%08X)\r\n", method, status);
+            succeeded++;
+            ucmConsolePrintText(L"[AUTO] SUCCESS", szLine);
+        }
+        else {
+            wsprintf(szLine, L"[-] Method %u: failed 0x%08X\r\n", method, status);
+        }
+        ucmAutoWriteString(hFile, szLine);
+    }
+
+    wsprintf(szLine, L"\r\nTested: %u, succeeded: %u\r\n", tested, succeeded);
+    ucmAutoWriteString(hFile, szLine);
+    CloseHandle(hFile);
+
+    return STATUS_SUCCESS;
+}
+
+/*
 * main
 *
 * Purpose:
@@ -178,6 +279,15 @@ NTSTATUS WINAPI ucmMain(
 #pragma comment(linker, "/ENTRY:main")
 VOID __cdecl main()
 {
+    if (ucmAutoRequested()) {
+        NTSTATUS status = ucmAutoScan();
+#ifdef _UCM_CONSOLE
+        ucmConsolePrintValueUlong(TEXT("[+] ucmAutoScan"), status, TRUE);
+        ucmConsoleRelease();
+#endif
+        ExitProcess(status);
+    }
+
 #ifdef _UCM_CONSOLE
     ULONG result;
     result = StubInit(ucmMain);
