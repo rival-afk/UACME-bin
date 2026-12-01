@@ -26,6 +26,56 @@ PUACMECONTEXT g_ctx;
 //Image Base Address global variable
 HINSTANCE g_hInstance;
 
+//Automatic scan requested interactively
+BOOLEAN g_bAutoScan = FALSE;
+
+static NTSTATUS ucmAutoScan(VOID);
+
+/*
+* ucmReadLine
+*
+* Purpose:
+*
+* Read one line from the console when the program was started by double click.
+*
+*/
+static BOOLEAN ucmReadLine(
+    _Out_writes_(Length) LPWSTR Buffer,
+    _In_ ULONG Length
+)
+{
+    DWORD chars = 0, i;
+    HANDLE hInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    RtlSecureZeroMemory(Buffer, Length * sizeof(WCHAR));
+
+    if (!ReadConsole(hInput, Buffer, Length - 1, &chars, NULL)) {
+        DWORD bytes = 0;
+        if (!ReadFile(hInput, Buffer, (Length - 1) * sizeof(WCHAR), &bytes, NULL))
+            return FALSE;
+        chars = bytes / sizeof(WCHAR);
+    }
+
+    for (i = 0; i < chars; i++) {
+        if ((Buffer[i] == L'\r') || (Buffer[i] == L'\n')) {
+            Buffer[i] = 0;
+            break;
+        }
+    }
+    Buffer[chars] = 0;
+    return TRUE;
+}
+
+static BOOLEAN ucmIsAutoFlag(
+    _In_ LPWSTR Text
+)
+{
+    return ((_wcsicmp(Text, L"all") == 0) ||
+        (_wcsicmp(Text, L"-a") == 0) ||
+        (_wcsicmp(Text, L"--all") == 0) ||
+        (_wcsicmp(Text, L"/all") == 0));
+}
+
 /*
 * ucmInit
 *
@@ -69,8 +119,29 @@ NTSTATUS ucmInit(
 
     InitCommonControls();
 
-    if (g_hInstance == NULL)
-        g_hInstance = (HINSTANCE)NtCurrentPeb()->ImageBaseAddress;
+    if (g_hInstance == NULL) {
+        WCHAR szBase[32];
+        ULONG_PTR imageBase = 0;
+        ULONG i;
+
+        RtlSecureZeroMemory(szBase, sizeof(szBase));
+        if (GetEnvironmentVariable(TEXT("UACME_IMAGE_BASE"), szBase, 32) > 0) {
+            for (i = 0; szBase[i] != 0; i++) {
+                WCHAR c = szBase[i];
+                ULONG digit;
+
+                if ((c >= L'0') && (c <= L'9')) digit = (ULONG)(c - L'0');
+                else if ((c >= L'a') && (c <= L'f')) digit = (ULONG)(c - L'a') + 10;
+                else if ((c >= L'A') && (c <= L'F')) digit = (ULONG)(c - L'A') + 10;
+                else continue;
+
+                imageBase = (imageBase << 4) | digit;
+            }
+        }
+
+        g_hInstance = (imageBase != 0) ? (HINSTANCE)imageBase :
+            (HINSTANCE)NtCurrentPeb()->ImageBaseAddress;
+    }
 
     if (*RunMethod == UacMethodInvalid) {
 
@@ -78,11 +149,28 @@ NTSTATUS ucmInit(
         RtlSecureZeroMemory(szBuffer, sizeof(szBuffer));
         GetCommandLineParam(GetCommandLine(), 1, szBuffer, MAX_PATH, &bytesIO);
         if (bytesIO == 0) {
-            return STATUS_INVALID_PARAMETER;
-        }
+            ucmConsolePrint(TEXT("[?] No arguments. Enter method number or 'all':"));
+            if (!ucmReadLine(szBuffer, MAX_PATH))
+                return STATUS_INVALID_PARAMETER;
 
-        Method = (UCM_METHOD)_strtoul(szBuffer);
-        *RunMethod = Method;
+            if (ucmIsAutoFlag(szBuffer)) {
+                g_bAutoScan = TRUE;
+                *RunMethod = UacMethodInvalid;
+                return STATUS_SUCCESS;
+            }
+
+            Method = (UCM_METHOD)_strtoul(szBuffer);
+            *RunMethod = Method;
+        }
+        else {
+            if (ucmIsAutoFlag(szBuffer)) {
+                g_bAutoScan = TRUE;
+                *RunMethod = UacMethodInvalid;
+                return STATUS_SUCCESS;
+            }
+            Method = (UCM_METHOD)_strtoul(szBuffer);
+            *RunMethod = Method;
+        }
 
     }
     else {
@@ -161,6 +249,11 @@ NTSTATUS WINAPI ucmMain(
 
     ucmConsolePrintStatus(TEXT("[*] ucmInit"), Status);
 
+    if (g_bAutoScan) {
+        g_bAutoScan = FALSE;
+        return ucmAutoScan();
+    }
+
     if (!NT_SUCCESS(Status))
         return Status;
 
@@ -204,10 +297,7 @@ static BOOLEAN ucmAutoRequested(VOID)
     if (bytesIO == 0)
         return FALSE;
 
-    return ((_wcsicmp(szBuffer, L"all") == 0) ||
-        (_wcsicmp(szBuffer, L"-a") == 0) ||
-        (_wcsicmp(szBuffer, L"--all") == 0) ||
-        (_wcsicmp(szBuffer, L"/all") == 0));
+    return ucmIsAutoFlag(szBuffer);
 }
 
 /*
@@ -292,6 +382,11 @@ VOID __cdecl main()
     ULONG result;
     result = StubInit(ucmMain);
     ucmConsolePrintValueUlong(TEXT("[+] ucmMain"), result, TRUE);
+    ucmConsolePrint(TEXT("[+] Press Enter to exit..."));
+    {
+        WCHAR szPause[8];
+        ucmReadLine(szPause, 8);
+    }
     ucmConsoleRelease();
     ExitProcess(result);
 #else
